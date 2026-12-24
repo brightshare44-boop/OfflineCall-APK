@@ -9,6 +9,8 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.net.wifi.WifiManager
 import android.os.*
 import java.io.DataInputStream
@@ -155,9 +157,9 @@ class CallService : Service() {
 
     private fun updateFgNotif(micActive: Boolean) {
         val text = when (state) {
-            CallState.IN_CALL -> "কথা চলছে: $peerName"
-            CallState.CALLING -> "কল করা হচ্ছে: $peerName"
-            CallState.RINGING -> "ইনকামিং কল: $peerName"
+            CallState.IN_CALL -> "কথা চলছে: " + peerName
+            CallState.CALLING -> "কল করা হচ্ছে: " + peerName
+            CallState.RINGING -> "ইনকামিং কল: " + peerName
             CallState.IDLE -> "চালু আছে (Wi-Fi ও ব্লুটুথ)"
         }
         val b = notifBuilder(CH_BG)
@@ -192,7 +194,7 @@ class CallService : Service() {
         val pi = openPending()
         val n = notifBuilder(CH_ALERT)
             .setSmallIcon(R.drawable.ic_launcher)
-            .setContentTitle("ইনকামিং $mLabel কল")
+            .setContentTitle("ইনকামিং " + mLabel + " কল")
             .setContentText(name)
             .setCategory(Notification.CATEGORY_CALL)
             .setOngoing(true)
@@ -227,13 +229,11 @@ class CallService : Service() {
     private fun notifyLogs() = ui.post { listener?.onLogsUpdated() }
     private fun postToast(m: String) = ui.post { listener?.onToast(m) }
 
-    // ==================== WI-FI ====================
-
     private fun startWifiPing() = Thread {
         while (running.get()) {
             try {
                 if (state == CallState.IDLE) {
-                    val data = "PING|${store.getDisplayName()}".toByteArray()
+                    val data = ("PING|" + store.getDisplayName()).toByteArray()
                     val s = DatagramSocket()
                     try {
                         s.broadcast = true
@@ -300,8 +300,8 @@ class CallService : Service() {
         if (clean.isEmpty()) return
         store.addChat(ChatMsg(ip, name, clean, false, "Wi-Fi", System.currentTimeMillis()))
         notifyChat()
-                sendWifiSig(ip, "MSG|" + store.getDisplayName() + "|" + clean)
-                
+        sendWifiSig(ip, "MSG|" + store.getDisplayName() + "|" + clean)
+    }
 
     fun startWifiCall(ip: String, name: String) {
         if (!hasMicPerm()) { postToast("মাইক্রোফোনের অনুমতি দিন"); return }
@@ -312,7 +312,7 @@ class CallService : Service() {
         Thread {
             var n = 0
             while (running.get() && state == CallState.CALLING && mode == Transport.WIFI && n < 15) {
-                sendWifiSig(ip, "CALL|${store.getDisplayName()}"); n++
+                sendWifiSig(ip, "CALL|" + store.getDisplayName()); n++
                 try { Thread.sleep(1500) } catch (_: Exception) {}
             }
             if (state == CallState.CALLING && mode == Transport.WIFI) {
@@ -320,10 +320,9 @@ class CallService : Service() {
             }
         }.start()
     }
+    // PART_1_END
 
-    // ==================== BLUETOOTH ====================
-
-    @SuppressLint("MissingPermission")
+        @SuppressLint("MissingPermission")
     private fun startBtServer() = Thread {
         while (running.get()) {
             try {
@@ -346,7 +345,7 @@ class CallService : Service() {
     @SuppressLint("MissingPermission")
     private fun handleIncomingBt(sock: BluetoothSocket) {
         val fb = try { sock.remoteDevice?.name ?: "Bluetooth" } catch (_: Exception) { "Bluetooth" }
-                val addr = try { sock.remoteDevice?.address ?: "" } catch (_: Exception) { "" }
+        val addr = try { sock.remoteDevice?.address ?: "" } catch (_: Exception) { "" }
         try {
             val inp = DataInputStream(sock.inputStream)
             if (inp.readByte().toInt() != PKT_CTRL) { sock.close(); return }
@@ -470,6 +469,7 @@ class CallService : Service() {
             try { btOut?.apply { writeByte(PKT_CTRL); writeUTF(msg); flush() } } catch (_: Exception) {}
         }
     }.start()
+
     fun acceptCall() {
         if (state != CallState.RINGING) return
         if (!hasMicPerm()) { postToast("মাইক্রোফোনের অনুমতি দিন"); return }
@@ -537,15 +537,18 @@ class CallService : Service() {
     private fun startWifiAudio(ip: String) {
         stopAudio(); inCall.set(true); audio.setCallAudioMode(true)
         Thread {
-            var rec: AudioRecord? = null; var fx = Pair<android.media.audiofx.AcousticEchoCanceler?, android.media.audiofx.NoiseSuppressor?>(null, null)
+            var rec: AudioRecord? = null
+            var fx: Pair<AcousticEchoCanceler?, NoiseSuppressor?> = Pair(null, null)
             try {
-                rec = audio.createRecorder(); fx = audio.attachEffects(rec.audioSessionId)
+                val rObj = audio.createRecorder()
+                rec = rObj
+                fx = audio.attachEffects(rObj.audioSessionId)
                 val addr = InetAddress.getByName(ip)
                 val s = DatagramSocket(); sendSock = s
                 val buf = ByteArray(AudioEngine.FRAME_BYTES)
-                rec.startRecording()
+                rObj.startRecording()
                 while (inCall.get() && running.get()) {
-                    val r = rec.read(buf, 0, buf.size)
+                    val r = rObj.read(buf, 0, buf.size)
                     if (r > 0 && !muted.get()) s.send(DatagramPacket(buf, r, addr, AUD_PORT))
                 }
             } catch (_: Exception) {} finally {
@@ -558,15 +561,16 @@ class CallService : Service() {
         Thread {
             var trk: AudioTrack? = null
             try {
-                trk = audio.createTrack()
+                val tObj = audio.createTrack()
+                trk = tObj
                 val s = DatagramSocket(null).apply { reuseAddress = true; soTimeout = 500; bind(InetSocketAddress(AUD_PORT)) }
                 recvSock = s
                 val buf = ByteArray(AudioEngine.FRAME_BYTES * 2)
-                trk.play()
+                tObj.play()
                 while (inCall.get() && running.get()) {
                     try {
                         val p = DatagramPacket(buf, buf.size); s.receive(p)
-                        if (p.length > 0) trk.write(p.data, 0, p.length)
+                        if (p.length > 0) tObj.write(p.data, 0, p.length)
                     } catch (_: SocketTimeoutException) {}
                 }
             } catch (_: Exception) {} finally {
@@ -581,13 +585,16 @@ class CallService : Service() {
         stopAudio(); inCall.set(true); audio.setCallAudioMode(true)
         synchronized(btTrackLock) { btTrack = audio.createTrack().apply { play() } }
         Thread {
-            var rec: AudioRecord? = null; var fx = Pair<android.media.audiofx.AcousticEchoCanceler?, android.media.audiofx.NoiseSuppressor?>(null, null)
+            var rec: AudioRecord? = null
+            var fx: Pair<AcousticEchoCanceler?, NoiseSuppressor?> = Pair(null, null)
             try {
-                rec = audio.createRecorder(); fx = audio.attachEffects(rec.audioSessionId)
+                val rObj = audio.createRecorder()
+                rec = rObj
+                fx = audio.attachEffects(rObj.audioSessionId)
                 val buf = ByteArray(AudioEngine.FRAME_BYTES)
-                rec.startRecording()
+                rObj.startRecording()
                 while (inCall.get() && running.get() && btSock != null) {
-                    val r = rec.read(buf, 0, buf.size)
+                    val r = rObj.read(buf, 0, buf.size)
                     if (r > 0 && !muted.get()) synchronized(btWriteLock) {
                         btOut?.apply { writeByte(PKT_AUDIO); writeShort(r); write(buf, 0, r); flush() }
                     }
@@ -657,5 +664,4 @@ class CallService : Service() {
     }
 }
 // END_OF_FILE
-
 

@@ -300,8 +300,8 @@ class CallService : Service() {
         if (clean.isEmpty()) return
         store.addChat(ChatMsg(ip, name, clean, false, "Wi-Fi", System.currentTimeMillis()))
         notifyChat()
-        sendWifiSig(ip, "MSG|${store.getDisplayName()}\vert{}$clean")
-    }
+                sendWifiSig(ip, "MSG|" + store.getDisplayName() + "|" + clean)
+                
 
     fun startWifiCall(ip: String, name: String) {
         if (!hasMicPerm()) { postToast("মাইক্রোফোনের অনুমতি দিন"); return }
@@ -346,4 +346,316 @@ class CallService : Service() {
     @SuppressLint("MissingPermission")
     private fun handleIncomingBt(sock: BluetoothSocket) {
         val fb = try { sock.remoteDevice?.name ?: "Bluetooth" } catch (_: Exception) { "Bluetooth" }
-        
+                val addr = try { sock.remoteDevice?.address ?: "" } catch (_: Exception) { "" }
+        try {
+            val inp = DataInputStream(sock.inputStream)
+            if (inp.readByte().toInt() != PKT_CTRL) { sock.close(); return }
+            val parts = inp.readUTF().split("|", limit = 3)
+            val cmd = parts[0]
+            val p1 = parts.getOrElse(1) { fb }.ifBlank { fb }
+            val p2 = parts.getOrElse(2) { "" }
+            when (cmd) {
+                "MSG" -> {
+                    if (p2.isNotBlank()) {
+                        store.addChat(ChatMsg(addr, p1, p2, true, "ব্লুটুথ", System.currentTimeMillis()))
+                        showChatNotif(p1, p2); notifyChat()
+                    }
+                    try { sock.close() } catch (_: Exception) {}
+                }
+                "CALL" -> if (state != CallState.IDLE) {
+                    try { DataOutputStream(sock.outputStream).apply { writeByte(PKT_CTRL); writeUTF("BUSY"); flush() } } catch (_: Exception) {}
+                    try { sock.close() } catch (_: Exception) {}
+                } else {
+                    btSock = sock; btOut = DataOutputStream(sock.outputStream)
+                    mode = Transport.BT; peerIp = null; peerName = p1; peerSub = addr
+                    wasOutgoing = false; wasAnswered = false; state = CallState.RINGING
+                    audio.startRinging(); updateFgNotif(false); showIncomingNotif(p1, "ব্লুটুথ"); notifyState()
+                    readBtLoop(sock, inp, fb, addr)
+                }
+                else -> try { sock.close() } catch (_: Exception) {}
+            }
+        } catch (_: Exception) { try { sock.close() } catch (_: Exception) {} }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun sendBtChat(dev: BluetoothDevice, name: String, addr: String, text: String) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        store.addChat(ChatMsg(addr, name, clean, false, "ব্লুটুথ", System.currentTimeMillis()))
+        notifyChat()
+        val payload = "MSG|" + store.getDisplayName() + "|" + clean
+        if (state == CallState.IN_CALL && mode == Transport.BT && peerSub == addr && btOut != null) {
+            sendBtCtrl(payload); return
+        }
+        Thread {
+            var s: BluetoothSocket? = null
+            try {
+                s = dev.createRfcommSocketToServiceRecord(BT_UUID)
+                s.connect()
+                DataOutputStream(s.outputStream).apply { writeByte(PKT_CTRL); writeUTF(payload); flush() }
+                Thread.sleep(150)
+            } catch (_: Exception) {
+                postToast("ব্লুটুথ মেসেজ পাঠানো যায়নি। অন্য ফোনে অ্যাপ চালু রাখুন।")
+            } finally { try { s?.close() } catch (_: Exception) {} }
+        }.start()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun startBtCall(dev: BluetoothDevice, name: String, addr: String) {
+        if (!hasMicPerm() || !hasBtPerm()) { postToast("মাইক্রোফোন ও ব্লুটুথের অনুমতি দিন"); return }
+        if (state != CallState.IDLE) return
+        mode = Transport.BT; peerIp = null; peerName = name; peerSub = addr
+        wasOutgoing = true; wasAnswered = false; state = CallState.CALLING
+        updateFgNotif(false); notifyState()
+        Thread {
+            try {
+                val s = dev.createRfcommSocketToServiceRecord(BT_UUID)
+                s.connect()
+                if (!running.get() || state != CallState.CALLING) { s.close(); return@Thread }
+                btSock = s; btOut = DataOutputStream(s.outputStream)
+                sendBtCtrl("CALL|" + store.getDisplayName())
+                audio.startRingback()
+                readBtLoop(s, DataInputStream(s.inputStream), name, addr)
+            } catch (_: Exception) {
+                if (mode == Transport.BT && state == CallState.CALLING) {
+                    endCall(false); postToast("ব্লুটুথ কানেক্ট হয়নি। অন্য ফোনে অ্যাপ চালু রাখুন।")
+                }
+            }
+        }.start()
+    }
+
+    private fun readBtLoop(sock: BluetoothSocket, inp: DataInputStream, fb: String, addr: String) {
+        val buf = ByteArray(AudioEngine.FRAME_BYTES * 4)
+        try {
+            while (running.get() && btSock === sock) {
+                when (inp.readByte().toInt()) {
+                    PKT_CTRL -> {
+                        val p = inp.readUTF().split("|", limit = 3)
+                        val c = p[0]
+                        val p1 = p.getOrElse(1) { fb }.ifBlank { fb }
+                        val p2 = p.getOrElse(2) { "" }
+                        when (c) {
+                            "ACCEPT" -> if (state == CallState.CALLING && mode == Transport.BT) { peerName = p1; beginCall() }
+                            "MSG" -> if (p2.isNotBlank()) {
+                                store.addChat(ChatMsg(addr, p1, p2, true, "ব্লুটুথ", System.currentTimeMillis()))
+                                showChatNotif(p1, p2); notifyChat()
+                            }
+                            "REJECT", "BUSY", "BYE" -> {
+                                endCall(false); postToast(if (c == "BUSY") "ব্যস্ত আছে" else "কল শেষ হয়েছে")
+                            }
+                        }
+                    }
+                    PKT_AUDIO -> {
+                        val len = inp.readUnsignedShort()
+                        if (len in 1..buf.size) {
+                            inp.readFully(buf, 0, len)
+                            synchronized(btTrackLock) { if (inCall.get()) btTrack?.write(buf, 0, len) }
+                        } else break
+                    }
+                    else -> break
+                }
+            }
+        } catch (_: Exception) {} finally {
+            if (btSock === sock) {
+                val active = state != CallState.IDLE
+                endCall(false)
+                if (active) postToast("ব্লুটুথ সংযোগ বিচ্ছিন্ন")
+            }
+            try { sock.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun sendBtCtrl(msg: String) = Thread {
+        synchronized(btWriteLock) {
+            try { btOut?.apply { writeByte(PKT_CTRL); writeUTF(msg); flush() } } catch (_: Exception) {}
+        }
+    }.start()
+    fun acceptCall() {
+        if (state != CallState.RINGING) return
+        if (!hasMicPerm()) { postToast("মাইক্রোফোনের অনুমতি দিন"); return }
+        audio.stopAllAlerts(); cancelNotif(ID_INC)
+        if (mode == Transport.WIFI) peerIp?.let { sendWifiSig(it, "ACCEPT|" + store.getDisplayName()); beginCall() }
+        else if (mode == Transport.BT) { sendBtCtrl("ACCEPT|" + store.getDisplayName()); beginCall() }
+    }
+
+    fun rejectCall() {
+        if (state != CallState.RINGING) return
+        audio.stopAllAlerts(); cancelNotif(ID_INC)
+        if (mode == Transport.WIFI) peerIp?.let { sendWifiSig(it, "REJECT") }
+        else if (mode == Transport.BT) sendBtCtrl("REJECT")
+        endCall(false)
+    }
+
+    private fun beginCall() {
+        audio.stopAllAlerts(); cancelNotif(ID_INC)
+        wasAnswered = true; callStart = System.currentTimeMillis()
+        muted.set(false); state = CallState.IN_CALL
+        updateFgNotif(true); notifyState()
+        if (mode == Transport.WIFI) peerIp?.let { startWifiAudio(it) }
+        else if (mode == Transport.BT) startBtAudio()
+    }
+
+    @Synchronized
+    fun endCall(sendBye: Boolean) {
+        val prev = state; val m = mode; val ip = peerIp
+        val pName = peerName; val pSub = peerSub
+        val dur = if (wasAnswered && callStart > 0) ((System.currentTimeMillis() - callStart) / 1000).coerceAtLeast(0) else 0L
+        val logType = when {
+            wasAnswered && wasOutgoing -> "আউটগোয়িং"
+            wasAnswered -> "ইনকামিং"
+            wasOutgoing -> "উত্তর নেই"
+            else -> "মিসড কল"
+        }
+        val s = btSock; val o = btOut
+        audio.stopAllAlerts(); cancelNotif(ID_INC); stopAudio()
+        btSock = null; btOut = null
+        mode = Transport.NONE; peerIp = null; peerName = ""; peerSub = ""
+        wasOutgoing = false; wasAnswered = false; callStart = 0L
+        state = CallState.IDLE
+        updateFgNotif(false); notifyState()
+
+        if (prev != CallState.IDLE && pName.isNotBlank()) {
+            store.addLog(CallLogEntry(pName, pSub, if (m == Transport.BT) "ব্লুটুথ" else "Wi-Fi", logType, dur, System.currentTimeMillis()))
+            notifyLogs()
+        }
+        if (sendBye && m == Transport.WIFI && ip != null) sendWifiSig(ip, "BYE")
+        if (s != null) Thread {
+            if (sendBye && m == Transport.BT) synchronized(btWriteLock) {
+                try { o?.apply { writeByte(PKT_CTRL); writeUTF("BYE"); flush() } } catch (_: Exception) {}
+            }
+            try { s.close() } catch (_: Exception) {}
+        }.start()
+    }
+
+    fun toggleMute(): Boolean {
+        val v = !muted.get(); muted.set(v); return v
+    }
+
+    fun toggleSpeaker(): Boolean = audio.toggleSpeaker()
+
+    @SuppressLint("MissingPermission")
+    private fun startWifiAudio(ip: String) {
+        stopAudio(); inCall.set(true); audio.setCallAudioMode(true)
+        Thread {
+            var rec: AudioRecord? = null; var fx = Pair<android.media.audiofx.AcousticEchoCanceler?, android.media.audiofx.NoiseSuppressor?>(null, null)
+            try {
+                rec = audio.createRecorder(); fx = audio.attachEffects(rec.audioSessionId)
+                val addr = InetAddress.getByName(ip)
+                val s = DatagramSocket(); sendSock = s
+                val buf = ByteArray(AudioEngine.FRAME_BYTES)
+                rec.startRecording()
+                while (inCall.get() && running.get()) {
+                    val r = rec.read(buf, 0, buf.size)
+                    if (r > 0 && !muted.get()) s.send(DatagramPacket(buf, r, addr, AUD_PORT))
+                }
+            } catch (_: Exception) {} finally {
+                audio.releaseEffects(fx.first, fx.second)
+                try { rec?.stop() } catch (_: Exception) {}; try { rec?.release() } catch (_: Exception) {}
+                try { sendSock?.close() } catch (_: Exception) {}; sendSock = null
+            }
+        }.start()
+
+        Thread {
+            var trk: AudioTrack? = null
+            try {
+                trk = audio.createTrack()
+                val s = DatagramSocket(null).apply { reuseAddress = true; soTimeout = 500; bind(InetSocketAddress(AUD_PORT)) }
+                recvSock = s
+                val buf = ByteArray(AudioEngine.FRAME_BYTES * 2)
+                trk.play()
+                while (inCall.get() && running.get()) {
+                    try {
+                        val p = DatagramPacket(buf, buf.size); s.receive(p)
+                        if (p.length > 0) trk.write(p.data, 0, p.length)
+                    } catch (_: SocketTimeoutException) {}
+                }
+            } catch (_: Exception) {} finally {
+                try { trk?.stop() } catch (_: Exception) {}; try { trk?.release() } catch (_: Exception) {}
+                try { recvSock?.close() } catch (_: Exception) {}; recvSock = null
+            }
+        }.start()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startBtAudio() {
+        stopAudio(); inCall.set(true); audio.setCallAudioMode(true)
+        synchronized(btTrackLock) { btTrack = audio.createTrack().apply { play() } }
+        Thread {
+            var rec: AudioRecord? = null; var fx = Pair<android.media.audiofx.AcousticEchoCanceler?, android.media.audiofx.NoiseSuppressor?>(null, null)
+            try {
+                rec = audio.createRecorder(); fx = audio.attachEffects(rec.audioSessionId)
+                val buf = ByteArray(AudioEngine.FRAME_BYTES)
+                rec.startRecording()
+                while (inCall.get() && running.get() && btSock != null) {
+                    val r = rec.read(buf, 0, buf.size)
+                    if (r > 0 && !muted.get()) synchronized(btWriteLock) {
+                        btOut?.apply { writeByte(PKT_AUDIO); writeShort(r); write(buf, 0, r); flush() }
+                    }
+                }
+            } catch (_: Exception) {} finally {
+                audio.releaseEffects(fx.first, fx.second)
+                try { rec?.stop() } catch (_: Exception) {}; try { rec?.release() } catch (_: Exception) {}
+            }
+        }.start()
+    }
+
+    private fun stopAudio() {
+        inCall.set(false)
+        try { sendSock?.close() } catch (_: Exception) {}
+        try { recvSock?.close() } catch (_: Exception) {}
+        synchronized(btTrackLock) {
+            try { btTrack?.stop() } catch (_: Exception) {}; try { btTrack?.release() } catch (_: Exception) {}
+            btTrack = null
+        }
+        audio.setCallAudioMode(false)
+    }
+
+    fun btAdapter(): BluetoothAdapter? = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
+    fun hasMicPerm() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+    fun hasBtPerm() = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+
+    private fun acquireMulticast() {
+        try {
+            val w = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            mLock = w.createMulticastLock("OfflineCallLock").apply { setReferenceCounted(true); acquire() }
+        } catch (_: Exception) {}
+    }
+
+    fun getLocalIps(): List<String> {
+        val list = mutableListOf<String>()
+        try {
+            val ifs = NetworkInterface.getNetworkInterfaces() ?: return list
+            while (ifs.hasMoreElements()) {
+                val nif = ifs.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val a = addrs.nextElement()
+                    if (a is Inet4Address && !a.isLoopbackAddress) {
+                        val ip = a.hostAddress ?: continue
+                        if (nif.name.startsWith("wlan") || nif.name.startsWith("ap") || nif.name.startsWith("swlan")) list.add(0, ip)
+                        else list.add(ip)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    private fun getBroadcasts(): List<InetAddress> {
+        val set = linkedSetOf<InetAddress>()
+        try {
+            val ifs = NetworkInterface.getNetworkInterfaces()
+            while (ifs != null && ifs.hasMoreElements()) {
+                val nif = ifs.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                for (ia in nif.interfaceAddresses) ia.broadcast?.let { set.add(it) }
+            }
+        } catch (_: Exception) {}
+        try { set.add(InetAddress.getByName("255.255.255.255")) } catch (_: Exception) {}
+        return set.toList()
+    }
+}
+// END_OF_FILE
+
+
